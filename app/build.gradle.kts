@@ -74,7 +74,10 @@ kotlin {
 
 dependencies {
     // LiteRT-LM Kotlin API — motor de inferencia on-device para Gemma
-    implementation("com.google.ai.edge.litertlm:litertlm-android:latest.release")
+    // Fijada: la 0.20.1 viene compilada con un Java demasiado nuevo (class file
+    // major version 69) y D8 no la puede procesar. 0.18.1 es la misma versión
+    // que usa iOS (SPM) y compila bien. No usar "latest.release" aquí.
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.1")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
