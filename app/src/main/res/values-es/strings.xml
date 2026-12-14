@@ -85,4 +85,8 @@
     <string name="pw_gracias">¡Gracias! Pro está activo.</string>
     <string name="pw_restaurado">Compras comprobadas.</string>
     <string name="pw_fin_traduccion">Has alcanzado el tiempo gratuito de traducción de hoy.</string>
+    <string name="interp_start">🎧 Modo intérprete</string>
+    <string name="interp_stop">⏹ Parar intérprete</string>
+    <string name="interp_listening">Escuchando… habla; traduce en cada pausa</string>
+    <string name="interp_hint">Manos libres: detecta tu idioma y traduce al otro.</string>
 </resources>

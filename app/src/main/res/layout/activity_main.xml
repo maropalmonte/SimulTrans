@@ -210,6 +210,18 @@
                 android:enabled="false"
                 android:text="" />
         </LinearLayout>
+
+        <!-- Modo intérprete continuo: escucha seguida, manos libres -->
+        <Button
+            android:id="@+id/btnInterprete"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginHorizontal="12dp"
+            android:layout_marginBottom="12dp"
+            android:textColor="#FFFFFF"
+            android:backgroundTint="#455A64"
+            android:enabled="false"
+            android:text="@string/interp_start" />
     </LinearLayout>
 
     <!-- ==================== PESTAÑA ASISTENTE IA ==================== -->

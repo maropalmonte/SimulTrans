@@ -21,6 +21,9 @@ import java.io.File
  * Cada llamada a [translate] o [ask] abre una conversación nueva, para que
  * el modelo no arrastre contexto de turnos anteriores.
  */
+/** Resultado del modo intérprete: transcripción, traducción e idioma de origen detectado. */
+data class InterpreteResultado(val original: String, val traduccion: String, val idiomaOrigen: String)
+
 class TranslationEngine(private val modelFile: File) {
     private lateinit var engine: Engine
     private val mutex = Mutex()
@@ -226,6 +229,59 @@ No uses formato markdown (asteriscos, almohadillas, viñetas): tus respuestas se
      * respetó el formato pedido; en ese caso quien llama puede recurrir
      * a transcribe() + translate().
      */
+    /**
+     * Modo intérprete: el audio está en UNO de los dos idiomas. El modelo
+     * detecta en cuál, transcribe y traduce al otro, en una sola llamada.
+     * Devuelve (original, traducción, idioma de origen detectado), o null si
+     * el modelo no respetó el formato. idiomaOrigen es uno de los dos nombres
+     * que se le pasan (en minúsculas), para que quien llama sepa la dirección.
+     */
+    suspend fun transcribeAndTranslateAuto(
+        audioFile: File,
+        langAName: String,
+        langBName: String,
+    ): InterpreteResultado? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val systemInstruction = """
+                Eres un intérprete profesional simultáneo entre $langAName y $langBName.
+                El audio adjunto está hablado en UNO de esos dos idiomas; detecta en cuál.
+                Responde SIEMPRE exactamente con estas tres líneas y nada más:
+                IDIOMA: <$langAName o $langBName, el idioma en que está hablado el audio>
+                ORIGINAL: <transcripción exacta de lo dicho, en ese idioma>
+                TRADUCCION: <traducción al OTRO idioma, sin explicaciones ni comillas>
+                Traduce el SENTIDO, no palabra por palabra: usa la expresión natural que diría un nativo y evita traducciones literales de modismos y de verbos con varios significados.
+                Si no se oye nada inteligible, responde únicamente: IDIOMA:
+            """.trimIndent()
+            val conversationConfig = ConversationConfig(
+                systemInstruction = Contents.of(systemInstruction),
+            )
+            val respuesta = engine.createConversation(conversationConfig).use { conversation ->
+                val contents = Contents.of(Content.AudioFile(audioFile.absolutePath))
+                conversation.sendMessage(contents).toString().trim()
+            }
+            val regex = Regex(
+                "IDIOMA:\\s*(.*?)\\s*ORIGINAL:\\s*(.*?)\\s*TRADUCCION:\\s*(.*)",
+                setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+            )
+            val m = regex.find(respuesta)
+            if (m == null) {
+                // Sin nada inteligible: solo "IDIOMA:" (posiblemente vacío).
+                if (respuesta.replace("IDIOMA:", "", ignoreCase = true).isBlank()) {
+                    InterpreteResultado("", "", langAName)
+                } else null
+            } else {
+                val idiomaDetectado = m.groupValues[1].trim().lowercase()
+                // Normaliza al nombre exacto de uno de los dos idiomas.
+                val origen = when {
+                    idiomaDetectado.contains(langBName.lowercase()) ||
+                        langBName.lowercase().contains(idiomaDetectado) && idiomaDetectado.isNotBlank() -> langBName
+                    else -> langAName
+                }
+                InterpreteResultado(m.groupValues[2].trim(), m.groupValues[3].trim(), origen)
+            }
+        }
+    }
+
     suspend fun transcribeAndTranslate(
         audioFile: File,
         fromLangName: String,

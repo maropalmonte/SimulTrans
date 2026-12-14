@@ -37,8 +37,11 @@ import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
+import android.speech.tts.UtteranceProgressListener
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -135,6 +138,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var spinnerLangB: Spinner
     private lateinit var btnLangA: Button
     private lateinit var btnLangB: Button
+    private lateinit var btnInterprete: Button
+    @Volatile private var interpreteActivo = false
+    private var interpreteJob: Job? = null
     private lateinit var btnPickModel: Button
     private lateinit var btnDownloadModel: Button
     private lateinit var btnClearHistory: TextView
@@ -264,6 +270,7 @@ class MainActivity : AppCompatActivity() {
         spinnerLangB = findViewById(R.id.spinnerLangB)
         btnLangA = findViewById(R.id.btnLangA)
         btnLangB = findViewById(R.id.btnLangB)
+        btnInterprete = findViewById(R.id.btnInterprete)
         btnPickModel = findViewById(R.id.btnPickModel)
         btnDownloadModel = findViewById(R.id.btnDownloadModel)
         btnClearHistory = findViewById(R.id.btnClearHistory)
@@ -327,6 +334,7 @@ class MainActivity : AppCompatActivity() {
 
         btnLangA.setOnClickListener { onLangButtonClick(langA) }
         btnLangB.setOnClickListener { onLangButtonClick(langB) }
+        btnInterprete.setOnClickListener { alternarInterprete() }
         btnPickModel.setOnClickListener {
             // "*/*" porque .litertlm no tiene un tipo MIME reconocido por Android
             pickModelFile.launch(arrayOf("*/*"))
@@ -403,6 +411,7 @@ class MainActivity : AppCompatActivity() {
             assistantContainer.visibility = View.GONE
         }
         tabAssistant.setOnClickListener {
+            if (interpreteActivo) detenerInterprete()
             translatorContainer.visibility = View.GONE
             assistantContainer.visibility = View.VISIBLE
         }
@@ -607,12 +616,143 @@ class MainActivity : AppCompatActivity() {
 
     /** Toca un botón de idioma: si ya está grabando ese idioma, para y traduce; si no, empieza a grabar. */
     private fun onLangButtonClick(idioma: Idioma) {
+        if (interpreteActivo) return
         if (grabandoTraductor && idiomaGrabandoTraductor == idioma) {
             detenerGrabacionTraductor()
         } else if (!grabandoTraductor && !grabandoAsistente && !isBusy) {
             iniciarGrabacionTraductor(idioma)
         }
     }
+
+    // ==================== MODO INTÉRPRETE CONTINUO (manos libres) ====================
+
+    private val UMBRAL_VOZ = 0.14f          // nivel a partir del cual se considera que hay voz
+    private val SILENCIO_FIN_MS = 1100L     // silencio sostenido que marca el fin de una frase
+    private val SEGMENTO_MAX_MS = 20000L    // corte de seguridad por frase
+
+    private fun alternarInterprete() {
+        if (interpreteActivo) { detenerInterprete(); return }
+        if (grabandoTraductor || grabandoAsistente || isBusy) return
+        if (langA == langB) return
+        if (!suscripcion.esPro && uso.msTraduccionRestantes() <= 0L) {
+            mostrarPaywall(getString(R.string.pw_limite_traduccion, Limites.MINUTOS_TRADUCCION))
+            return
+        }
+        interpreteActivo = true
+        btnInterprete.text = getString(R.string.interp_stop)
+        btnLangA.isEnabled = false
+        btnLangB.isEnabled = false
+        interpreteJob = lifecycleScope.launch { bucleInterprete() }
+    }
+
+    private fun detenerInterprete() {
+        interpreteActivo = false
+        grabacionActiva = false
+        interpreteJob?.cancel()
+        interpreteJob = null
+        tts.stop()
+        ocultarIndicadorEscucha()
+        progressBar.visibility = View.GONE
+        isBusy = false
+        btnInterprete.text = getString(R.string.interp_start)
+        updateLanguageButtons()
+        statusText.text = getString(R.string.status_ready)
+    }
+
+    /** Bucle principal: escuchar una frase → traducir → leer → repetir. */
+    private suspend fun bucleInterprete() {
+        try {
+            while (interpreteActivo) {
+                if (!suscripcion.esPro && uso.msTraduccionRestantes() <= 0L) {
+                    withContext(Dispatchers.Main) {
+                        mostrarPaywall(getString(R.string.pw_limite_traduccion, Limites.MINUTOS_TRADUCCION))
+                    }
+                    break
+                }
+                val archivo = grabarSegmentoInterprete() ?: continue
+                if (!interpreteActivo) break
+                withContext(Dispatchers.Main) {
+                    statusText.text = getString(R.string.translating)
+                    progressBar.visibility = View.VISIBLE
+                }
+                val res = try {
+                    translationEngine.transcribeAndTranslateAuto(
+                        archivo, langA.displayName.lowercase(), langB.displayName.lowercase()
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    null
+                }
+                withContext(Dispatchers.Main) { progressBar.visibility = View.GONE }
+                if (!interpreteActivo) break
+                if (res != null && res.original.isNotBlank() && res.traduccion.isNotBlank()) {
+                    val origen = if (res.idiomaOrigen == langB.displayName.lowercase()) langB else langA
+                    val destino = if (origen == langA) langB else langA
+                    withContext(Dispatchers.Main) {
+                        addBubble(res.original, origen)
+                        addBubble(res.traduccion, destino)
+                    }
+                    speakAndWait(res.traduccion, destino)
+                }
+            }
+        } catch (_: CancellationException) {
+            // Parada normal al pulsar "Parar".
+        } finally {
+            withContext(Dispatchers.Main) {
+                if (interpreteActivo) detenerInterprete()
+            }
+        }
+    }
+
+    /**
+     * Graba una frase: espera a que empiece la voz y la corta cuando detecta
+     * un silencio sostenido. Devuelve el .wav, o null si no hubo voz.
+     */
+    private suspend fun grabarSegmentoInterprete(): File? {
+        val arrancada = withContext(Dispatchers.Main) { iniciarGrabacion() }
+        if (!arrancada) { interpreteActivo = false; return null }
+        withContext(Dispatchers.Main) {
+            statusText.text = getString(R.string.interp_listening)
+            mostrarIndicadorEscucha(transcriptContainer, scrollView, "#607D8B", false)
+        }
+        val t0 = System.currentTimeMillis()
+        var huboVoz = false
+        var ultimaVoz = System.currentTimeMillis()
+        while (interpreteActivo) {
+            val ahora = System.currentTimeMillis()
+            if (nivelVoz > UMBRAL_VOZ) { huboVoz = true; ultimaVoz = ahora }
+            if (huboVoz && ahora - ultimaVoz > SILENCIO_FIN_MS) break
+            if (huboVoz && ahora - t0 > SEGMENTO_MAX_MS) break
+            delay(80)
+        }
+        if (!suscripcion.esPro) {
+            val dur = System.currentTimeMillis() - t0
+            withContext(Dispatchers.Main) { uso.sumarTraduccion(dur); actualizarUso() }
+        }
+        val archivo = detenerGrabacionYObtenerArchivo()
+        withContext(Dispatchers.Main) { ocultarIndicadorEscucha() }
+        return if (huboVoz) archivo else null
+    }
+
+    /** Lee un texto en voz alta y suspende hasta que termina (para no grabarse a sí misma). */
+    private suspend fun speakAndWait(text: String, idioma: Idioma) =
+        suspendCancellableCoroutine<Unit> { cont ->
+            val r = tts.setLanguage(idioma.ttsLocale)
+            if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+                if (cont.isActive) cont.resume(Unit)
+                return@suspendCancellableCoroutine
+            }
+            val id = "interp_" + System.nanoTime()
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) { if (cont.isActive) cont.resume(Unit) }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) { if (cont.isActive) cont.resume(Unit) }
+            })
+            tts.speak(limpiarTextoParaVoz(text), TextToSpeech.QUEUE_FLUSH, null, id)
+            cont.invokeOnCancellation { tts.stop() }
+        }
 
     // ==================== LÍMITES DIARIOS Y SUSCRIPCIÓN PRO ====================
 
@@ -784,6 +924,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== ASISTENTE IA: grabar y dictar ====================
 
     private fun onMicAssistantClick() {
+        if (interpreteActivo) return
         if (grabandoAsistente) {
             detenerGrabacionAsistente()
         } else if (!grabandoTraductor && !grabandoAsistente && !isBusy) {
@@ -1265,6 +1406,7 @@ class MainActivity : AppCompatActivity() {
         }
         btnLangA.isEnabled = modelReady && !mismoIdioma
         btnLangB.isEnabled = modelReady && !mismoIdioma
+        btnInterprete.isEnabled = modelReady && !mismoIdioma
     }
 
     /**
