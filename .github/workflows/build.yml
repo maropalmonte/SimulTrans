@@ -9,6 +9,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout del repositorio
@@ -53,3 +55,22 @@ jobs:
         with:
           name: SimulTrans-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      # Publica el APK como "Release" con un enlace de descarga directo y
+      # estable, para poder instalarlo de un toque desde el móvil (descargar
+      # artefactos de Actions no funciona bien en el navegador del teléfono).
+      # Enlace fijo: releases/download/debug/SimulTrans-debug.apk
+      - name: Preparar APK con nombre fijo
+        run: cp app/build/outputs/apk/debug/app-debug.apk SimulTrans-debug.apk
+
+      - name: Publicar APK como Release (debug)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: debug
+          name: SimulTrans (última versión de prueba)
+          body: |
+            APK de prueba más reciente, actualizado automáticamente en cada cambio.
+            Commit ${{ github.sha }}.
+            Descarga directa: SimulTrans-debug.apk
+          files: SimulTrans-debug.apk
+          prerelease: true
